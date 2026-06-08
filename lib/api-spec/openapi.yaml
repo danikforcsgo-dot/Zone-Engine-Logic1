@@ -3,20 +3,29 @@ info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: Forex Zone Trader API
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: pairs
+    description: Currency pair operations
+  - name: zones
+    description: Zone operations
+  - name: signals
+    description: Signal operations
+  - name: journal
+    description: Trade journal operations
+  - name: alerts
+    description: Alert operations
 paths:
   /healthz:
     get:
       operationId: healthCheck
       tags: [health]
       summary: Health check
-      description: Returns server health status
       responses:
         "200":
           description: Healthy
@@ -24,6 +33,205 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /pairs:
+    get:
+      operationId: getPairs
+      tags: [pairs]
+      summary: Get all currency pairs
+      responses:
+        "200":
+          description: List of currency pairs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Pair"
+
+  /zones:
+    get:
+      operationId: getZones
+      tags: [zones]
+      summary: Get all zones
+      responses:
+        "200":
+          description: List of zones
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ZoneItem"
+
+  /zones/sessions:
+    get:
+      operationId: getSessions
+      tags: [zones]
+      summary: Get current trading sessions
+      responses:
+        "200":
+          description: Session information
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionsResult"
+
+  /signals:
+    get:
+      operationId: getSignals
+      tags: [signals]
+      summary: Get all trading signals
+      responses:
+        "200":
+          description: List of signals
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Signal"
+
+  /signals/{id}/cancel:
+    patch:
+      operationId: cancelSignal
+      tags: [signals]
+      summary: Cancel a signal
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Signal cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Signal"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /journal:
+    get:
+      operationId: getJournal
+      tags: [journal]
+      summary: Get journal entries
+      responses:
+        "200":
+          description: Journal data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JournalData"
+    post:
+      operationId: createJournalEntry
+      tags: [journal]
+      summary: Create a journal entry
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JournalEntryInput"
+      responses:
+        "201":
+          description: Created entry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JournalEntry"
+
+  /journal/{id}:
+    delete:
+      operationId: deleteJournalEntry
+      tags: [journal]
+      summary: Delete a journal entry
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted
+
+  /alerts:
+    get:
+      operationId: getAlerts
+      tags: [alerts]
+      summary: Get all alerts
+      responses:
+        "200":
+          description: List of alerts
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Alert"
+    post:
+      operationId: createAlert
+      tags: [alerts]
+      summary: Create an alert
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AlertInput"
+      responses:
+        "201":
+          description: Created alert
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Alert"
+
+  /alerts/{id}:
+    patch:
+      operationId: updateAlert
+      tags: [alerts]
+      summary: Update an alert (toggle active)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AlertUpdate"
+      responses:
+        "200":
+          description: Updated alert
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Alert"
+    delete:
+      operationId: deleteAlert
+      tags: [alerts]
+      summary: Delete an alert
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +242,358 @@ components:
       required:
         - status
 
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+        - error
+
+    Pair:
+      type: object
+      properties:
+        id:
+          type: string
+        symbol:
+          type: string
+        name:
+          type: string
+        price:
+          type: number
+        change:
+          type: number
+        trend:
+          type: string
+          enum: ["Bullish", "Bearish", "Neutral"]
+        zoneCount:
+          type: number
+        signalCount:
+          type: number
+        category:
+          type: string
+          enum: ["Major", "Minor"]
+        favorite:
+          type: boolean
+      required:
+        - id
+        - symbol
+        - name
+        - price
+        - change
+        - trend
+        - zoneCount
+        - signalCount
+        - category
+        - favorite
+
+    ZoneItem:
+      type: object
+      properties:
+        id:
+          type: string
+        symbol:
+          type: string
+        type:
+          type: string
+          enum: ["Supply", "Demand"]
+        timeframe:
+          type: string
+        probability:
+          type: number
+        priceHigh:
+          type: number
+        priceLow:
+          type: number
+        strength:
+          type: number
+        tests:
+          type: number
+        ageDays:
+          type: number
+        poc:
+          type: number
+        htfConfluence:
+          type: number
+      required:
+        - id
+        - symbol
+        - type
+        - timeframe
+        - probability
+        - priceHigh
+        - priceLow
+        - strength
+        - tests
+        - ageDays
+        - poc
+        - htfConfluence
+
+    Signal:
+      type: object
+      properties:
+        id:
+          type: string
+        symbol:
+          type: string
+        direction:
+          type: string
+          enum: ["BUY", "SELL"]
+        status:
+          type: string
+          enum: ["Active", "Triggered", "Hit TP", "Hit SL", "Cancelled"]
+        session:
+          type: string
+        entry:
+          type: number
+        stopLoss:
+          type: number
+        takeProfit1:
+          type: number
+        confidence:
+          type: number
+        rr:
+          type: number
+        description:
+          type: string
+      required:
+        - id
+        - symbol
+        - direction
+        - status
+        - session
+        - entry
+        - stopLoss
+        - takeProfit1
+        - confidence
+        - rr
+        - description
+
+    JournalStats:
+      type: object
+      properties:
+        winRate:
+          type: number
+        trades:
+          type: number
+        wins:
+          type: number
+        losses:
+          type: number
+        totalPips:
+          type: number
+        avgRR:
+          type: number
+      required:
+        - winRate
+        - trades
+        - wins
+        - losses
+        - totalPips
+        - avgRR
+
+    SessionPerformance:
+      type: object
+      properties:
+        session:
+          type: string
+        winRate:
+          type: number
+        wins:
+          type: number
+        losses:
+          type: number
+      required:
+        - session
+        - winRate
+        - wins
+        - losses
+
+    JournalEntry:
+      type: object
+      properties:
+        id:
+          type: string
+        symbol:
+          type: string
+        direction:
+          type: string
+          enum: ["Buy", "Sell"]
+        session:
+          type: string
+        outcome:
+          type: string
+          enum: ["WIN", "LOSS"]
+        entry:
+          type: number
+        exit:
+          type: number
+        rrActual:
+          type: number
+        rrPlanned:
+          type: number
+        pips:
+          type: number
+        notes:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        createdAt:
+          type: string
+      required:
+        - id
+        - symbol
+        - direction
+        - session
+        - outcome
+        - entry
+        - exit
+        - rrActual
+        - rrPlanned
+        - pips
+        - notes
+        - tags
+        - createdAt
+
+    JournalData:
+      type: object
+      properties:
+        stats:
+          $ref: "#/components/schemas/JournalStats"
+        sessionPerformance:
+          type: array
+          items:
+            $ref: "#/components/schemas/SessionPerformance"
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/JournalEntry"
+      required:
+        - stats
+        - sessionPerformance
+        - entries
+
+    JournalEntryInput:
+      type: object
+      properties:
+        symbol:
+          type: string
+        direction:
+          type: string
+          enum: ["Buy", "Sell"]
+        session:
+          type: string
+        outcome:
+          type: string
+          enum: ["WIN", "LOSS"]
+        entry:
+          type: number
+        exit:
+          type: number
+        rrActual:
+          type: number
+        rrPlanned:
+          type: number
+        pips:
+          type: number
+        notes:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+      required:
+        - symbol
+        - direction
+        - session
+        - outcome
+        - entry
+        - exit
+        - rrActual
+        - rrPlanned
+        - pips
+        - notes
+
+    Alert:
+      type: object
+      properties:
+        id:
+          type: string
+        symbol:
+          type: string
+        type:
+          type: string
+          enum: ["zone entry", "price reach", "bias change", "signal trigger"]
+        price:
+          type: number
+        description:
+          type: string
+        active:
+          type: boolean
+      required:
+        - id
+        - symbol
+        - type
+        - price
+        - description
+        - active
+
+    AlertInput:
+      type: object
+      properties:
+        symbol:
+          type: string
+        type:
+          type: string
+          enum: ["zone entry", "price reach", "bias change", "signal trigger"]
+        price:
+          type: number
+        description:
+          type: string
+      required:
+        - symbol
+        - type
+        - price
+        - description
+
+    AlertUpdate:
+      type: object
+      properties:
+        active:
+          type: boolean
+      required:
+        - active
+
+    SessionInfo:
+      type: object
+      properties:
+        name:
+          type: string
+        utcRange:
+          type: string
+        isActive:
+          type: boolean
+        pairs:
+          type: array
+          items:
+            type: string
+      required:
+        - name
+        - utcRange
+        - isActive
+        - pairs
+
+    SessionsResult:
+      type: object
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: "#/components/schemas/SessionInfo"
+        currentSession:
+          type: string
+      required:
+        - sessions
+        - currentSession
