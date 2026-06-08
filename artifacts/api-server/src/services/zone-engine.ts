@@ -1,6 +1,9 @@
 export type Timeframe = "M1" | "M5" | "M15" | "H1" | "H4" | "D1";
-
 export type MarketStructure = "bullish" | "bearish" | "ranging";
+
+// ─────────────────────────────────────────
+// INTERFACES
+// ─────────────────────────────────────────
 
 export interface Candle {
   timestamp: number;
@@ -30,12 +33,18 @@ export interface Zone {
   session?: string;
 }
 
+export interface SwingPoint {
+  price: number;
+  index: number;
+  timestamp: number;
+}
+
 export interface MarketStructureResult {
   structure: MarketStructure;
   bosLevels: number[];
   chochLevels: number[];
-  swingHighs: { price: number; index: number }[];
-  swingLows: { price: number; index: number }[];
+  swingHighs: SwingPoint[];
+  swingLows: SwingPoint[];
 }
 
 export interface VolumeProfile {
@@ -43,6 +52,36 @@ export interface VolumeProfile {
   vah: number;
   val: number;
   highVolumeNodes: number[];
+}
+
+export interface RangeAnalysis {
+  rangeHigh: number;
+  rangeLow: number;
+  equilibrium: number;
+  premiumTop: number;
+  premiumBottom: number;
+  discountTop: number;
+  discountBottom: number;
+  currentBias: "premium" | "discount" | "equilibrium";
+}
+
+export interface Displacement {
+  direction: "bullish" | "bearish";
+  magnitude: number;
+  candleIndex: number;
+  timestamp: number;
+}
+
+export interface BacktestResult {
+  zoneId: string;
+  zoneType: Zone["type"];
+  side: Zone["side"];
+  triggered: boolean;
+  triggerTime?: number;
+  triggerPrice?: number;
+  outcome?: "win" | "loss" | "open";
+  rMultiple?: number;
+  pipsGained?: number;
 }
 
 export interface SessionInfo {
@@ -56,78 +95,107 @@ export interface KillZoneInfo {
   utcRange: string;
 }
 
+// ─────────────────────────────────────────
+// ZONE ENGINE
+// ─────────────────────────────────────────
+
 export class ZoneEngine {
+
+  // ── Kill Zones ──────────────────────────
   private static readonly KILL_ZONES = [
-    { name: "London Open",  start: 7,  end: 10, utcRange: "07:00–10:00 UTC" },
-    { name: "NY Open",      start: 12, end: 15, utcRange: "12:00–15:00 UTC" },
-    { name: "London Close", start: 15, end: 17, utcRange: "15:00–17:00 UTC" },
-    { name: "NY Close",     start: 20, end: 23, utcRange: "20:00–23:00 UTC" },
+    { name: "London Open",        start: 7,  end: 10, utcRange: "07:00–10:00 UTC" },
+    { name: "NY Open",            start: 12, end: 15, utcRange: "12:00–15:00 UTC" },
+    { name: "London Close",       start: 15, end: 17, utcRange: "15:00–17:00 UTC" },
+    { name: "NY Close",           start: 20, end: 23, utcRange: "20:00–23:00 UTC" },
+    { name: "Asian Session Open", start: 0,  end: 2,  utcRange: "00:00–02:00 UTC" },
   ];
 
-  /**
-   * Главная функция расчёта зон — возвращает Zone[]
-   */
-  static calculateZones(
-    symbol: string,
-    candles: Candle[],
-    timeframe: Timeframe = "H4"
-  ): Zone[] {
-    if (candles.length < 80) {
-      throw new Error("Недостаточно данных для анализа (минимум 80 свечей)");
-    }
+  // ── In-memory calculation cache ─────────
+  private static readonly _cache = new Map<string, { zones: Zone[]; at: number }>();
+  private static readonly CACHE_TTL_MS = 30_000;
 
-    const currentSession  = this.getCurrentSession();
-    const activeKillZones = this.getActiveKillZones();
+  // ─────────────────────────────────────────
+  // MAIN ENTRY POINT
+  // ─────────────────────────────────────────
 
-    // 1. Кэшируем swing points (важно для производительности)
-    const swings = this.findSwingPoints(candles);
+  static calculateZones(symbol: string, candles: Candle[], timeframe: Timeframe = "H4"): Zone[] {
+    if (candles.length < 80) throw new Error("Minimum 80 candles required");
 
-    // 2. Структура рынка + BOS/CHOCH
-    const structure = this.detectMarketStructureWithBOSCHOCH(candles, swings);
+    const sorted = [...candles].sort((a, b) => a.timestamp - b.timestamp);
 
-    // 3. Генерация всех зон
+    // Cache по последнему timestamp свечи
+    const cacheKey = `${symbol}:${timeframe}:${sorted[sorted.length - 1]!.timestamp}`;
+    const cached = this._cache.get(cacheKey);
+    if (cached && Date.now() - cached.at < this.CACHE_TTL_MS) return cached.zones;
+
+    const session     = this.getCurrentSession();
+    const activeKZs   = this.getActiveKillZones();
+
+    // 1. Swing points (оптимизированный, без slice)
+    const swings      = this.findSwingPoints(sorted);
+
+    // 2. Рыночная структура
+    const structure   = this.detectMarketStructureWithBOSCHOCH(sorted, swings);
+
+    // 3. Volume profile (настоящий гистограмм-based)
+    const vp          = this.calculateVolumeProfile(sorted);
+
+    // 4. Зоны
     let zones: Zone[] = [
-      ...this.detectFVGs(candles),
-      ...this.detectOrderBlocks(candles, structure),
-      ...this.detectBreakerBlocks(candles, structure),
-      ...this.detectLiquidityZones(candles),
+      ...this.detectFVGs(sorted),
+      ...this.detectOrderBlocks(sorted, structure),
+      ...this.detectBreakerBlocks(sorted, structure),
+      ...this.detectLiquidityZones(sorted),
     ];
 
-    // 4. Volume Profile
-    const volumeProfile = this.calculateVolumeProfile(candles);
-
-    // 5. Обогащение + проверка mitigation
-    zones = zones.map(zone =>
-      this.enrichZoneAndCheckMitigation(zone, candles, structure, volumeProfile, currentSession, activeKillZones)
+    // 5. Обогащение + глобальный mitigation check
+    zones = zones.map(z =>
+      this.enrichZoneAndCheckMitigation(z, sorted, structure, vp, session, activeKZs)
     );
 
-    // 6. Финальная фильтрация и сортировка
-    return this.filterSignificantZones(zones);
+    // 6. Фильтрация и лимит
+    const result = this.filterSignificantZones(zones);
+
+    // Сохранить в кэш, ограничить размер
+    this._cache.set(cacheKey, { zones: result, at: Date.now() });
+    if (this._cache.size > 200) {
+      const oldest = [...this._cache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (oldest) this._cache.delete(oldest[0]);
+    }
+
+    return result;
   }
 
   // ─────────────────────────────────────────
-  // SWING POINTS
+  // SWING POINTS — без slice(), O(n × k)
   // ─────────────────────────────────────────
 
-  private static findSwingPoints(candles: Candle[]) {
-    const left = 5, right = 5;
-    const swingHighs: { price: number; index: number }[] = [];
-    const swingLows:  { price: number; index: number }[] = [];
+  private static findSwingPoints(candles: Candle[], left = 5, right = 5): { swingHighs: SwingPoint[]; swingLows: SwingPoint[] } {
+    const n = candles.length;
+    const swingHighs: SwingPoint[] = [];
+    const swingLows:  SwingPoint[] = [];
 
-    for (let i = left; i < candles.length - right; i++) {
-      const window = candles.slice(i - left, i + right + 1);
-      const isHigh = candles[i]!.high === Math.max(...window.map(c => c.high));
-      const isLow  = candles[i]!.low  === Math.min(...window.map(c => c.low));
+    for (let i = left; i < n - right; i++) {
+      const pivot = candles[i]!;
+      let isHigh = true, isLow = true;
 
-      if (isHigh) swingHighs.push({ price: candles[i]!.high, index: i });
-      if (isLow)  swingLows.push({ price: candles[i]!.low,  index: i });
+      for (let j = i - left; j <= i + right; j++) {
+        if (j === i) continue;
+        const c = candles[j]!;
+        if (c.high > pivot.high) { isHigh = false; }
+        if (c.low  < pivot.low)  { isLow  = false; }
+        if (!isHigh && !isLow)   break; // ранний выход
+      }
+
+      if (isHigh) swingHighs.push({ price: pivot.high, index: i, timestamp: pivot.timestamp });
+      if (isLow)  swingLows.push ({ price: pivot.low,  index: i, timestamp: pivot.timestamp });
     }
 
     return { swingHighs, swingLows };
   }
 
   // ─────────────────────────────────────────
-  // СТРУКТУРА РЫНКА — BOS / CHOCH
+  // MARKET STRUCTURE — BOS / CHOCH
   // ─────────────────────────────────────────
 
   private static detectMarketStructureWithBOSCHOCH(
@@ -139,18 +207,13 @@ export class ZoneEngine {
     const bosLevels:  number[] = [];
     const chochLevels: number[] = [];
 
-    let lastHigh = -Infinity;
-    let lastLow  = Infinity;
+    let lastHigh = -Infinity, lastLow = Infinity;
 
     for (const { price } of swingHighs) {
       if (price > lastHigh) {
         bosLevels.push(price);
-        if (structure === "bearish") {
-          chochLevels.push(price);
-          structure = "bullish";
-        } else if (structure === "ranging") {
-          structure = "bullish";
-        }
+        if      (structure === "bearish") { chochLevels.push(price); structure = "bullish"; }
+        else if (structure === "ranging") { structure = "bullish"; }
         lastHigh = price;
       }
     }
@@ -158,51 +221,47 @@ export class ZoneEngine {
     for (const { price } of swingLows) {
       if (price < lastLow) {
         bosLevels.push(price);
-        if (structure === "bullish") {
-          chochLevels.push(price);
-          structure = "bearish";
-        } else if (structure === "ranging") {
-          structure = "bearish";
-        }
+        if      (structure === "bullish") { chochLevels.push(price); structure = "bearish"; }
+        else if (structure === "ranging") { structure = "bearish"; }
         lastLow = price;
       }
     }
 
     return {
       structure,
-      bosLevels:   [...new Set(bosLevels)].sort((a, b) => b - a),
-      chochLevels: [...new Set(chochLevels)],
+      bosLevels:   [...new Set(bosLevels)].sort((a, b) => b - a).slice(0, 10),
+      chochLevels: [...new Set(chochLevels)].slice(-5),
       swingHighs,
       swingLows,
     };
   }
 
   // ─────────────────────────────────────────
-  // FVG — FAIR VALUE GAPS
+  // FVG
   // ─────────────────────────────────────────
 
   private static detectFVGs(candles: Candle[]): Zone[] {
     const zones: Zone[] = [];
-    const recentCandles = candles.slice(-60);
-    const avgBody = recentCandles.reduce((sum, c) => sum + Math.abs(c.close - c.open), 0) / recentCandles.length;
+    const recent60 = candles.slice(-60);
+    const avgBody  = recent60.reduce((s, c) => s + Math.abs(c.close - c.open), 0) / recent60.length;
 
     for (let i = 2; i < candles.length; i++) {
       const prev = candles[i - 2]!;
       const curr = candles[i - 1]!;
+      const next = candles[i]!;
 
-      if (prev.high < curr.low && (curr.low - prev.high) > avgBody * 0.4) {
-        const mid = (prev.high + curr.low) / 2;
-        zones.push(this.createBaseZone("fvg", "bullish", mid, curr.timestamp, ["Bullish FVG"],
-          prev.high, curr.low));
+      if (next.low > prev.high && (next.low - prev.high) > avgBody * 0.4) {
+        const hi = next.low, lo = prev.high;
+        zones.push(this.createBaseZone({ type: "fvg", side: "bullish", priceLevel: (hi + lo) / 2, priceHigh: hi, priceLow: lo, startTime: curr.timestamp, reasons: ["Bullish FVG"] }));
       }
 
-      if (prev.low > curr.high && (prev.low - curr.high) > avgBody * 0.4) {
-        const mid = (prev.low + curr.high) / 2;
-        zones.push(this.createBaseZone("fvg", "bearish", mid, curr.timestamp, ["Bearish FVG"],
-          prev.low, curr.high));
+      if (next.high < prev.low && (prev.low - next.high) > avgBody * 0.4) {
+        const hi = prev.low, lo = next.high;
+        zones.push(this.createBaseZone({ type: "fvg", side: "bearish", priceLevel: (hi + lo) / 2, priceHigh: hi, priceLow: lo, startTime: curr.timestamp, reasons: ["Bearish FVG"] }));
       }
     }
-    return zones;
+
+    return this.deduplicateByPrice(zones, 12);
   }
 
   // ─────────────────────────────────────────
@@ -212,23 +271,25 @@ export class ZoneEngine {
   private static detectOrderBlocks(candles: Candle[], structure: MarketStructureResult): Zone[] {
     const zones: Zone[] = [];
 
-    structure.swingLows.slice(-8).forEach(s => {
-      const c = candles[s.index]!;
+    for (const sl of structure.swingLows.slice(-8)) {
+      const c  = candles[sl.index]!;
       const hi = Math.max(c.open, c.close);
       const lo = Math.min(c.open, c.close);
-      zones.push(this.createBaseZone("orderblock", "bullish", s.price, c.timestamp,
-        ["Demand Order Block"], hi, lo));
-    });
+      const confirmed = candles.slice(sl.index + 1, sl.index + 6).some(nc => nc.close > c.high);
+      if (!confirmed) continue;
+      zones.push(this.createBaseZone({ type: "orderblock", side: "bullish", priceLevel: sl.price, priceHigh: hi, priceLow: lo, startTime: c.timestamp, reasons: ["Demand Order Block"], strength: 72 }));
+    }
 
-    structure.swingHighs.slice(-8).forEach(s => {
-      const c = candles[s.index]!;
+    for (const sh of structure.swingHighs.slice(-8)) {
+      const c  = candles[sh.index]!;
       const hi = Math.max(c.open, c.close);
       const lo = Math.min(c.open, c.close);
-      zones.push(this.createBaseZone("orderblock", "bearish", s.price, c.timestamp,
-        ["Supply Order Block"], hi, lo));
-    });
+      const confirmed = candles.slice(sh.index + 1, sh.index + 6).some(nc => nc.close < c.low);
+      if (!confirmed) continue;
+      zones.push(this.createBaseZone({ type: "orderblock", side: "bearish", priceLevel: sh.price, priceHigh: hi, priceLow: lo, startTime: c.timestamp, reasons: ["Supply Order Block"], strength: 72 }));
+    }
 
-    return zones;
+    return this.deduplicateByPrice(zones, 10);
   }
 
   // ─────────────────────────────────────────
@@ -237,13 +298,36 @@ export class ZoneEngine {
 
   private static detectBreakerBlocks(candles: Candle[], structure: MarketStructureResult): Zone[] {
     const zones: Zone[] = [];
+
     if (structure.chochLevels.length > 0) {
       const lastChoch = structure.chochLevels[structure.chochLevels.length - 1]!;
       const side = structure.structure === "bullish" ? "bearish" : "bullish";
-      zones.push(this.createBaseZone("breaker", side, lastChoch, Date.now(), ["Breaker Block"],
-        lastChoch * 1.001, lastChoch * 0.999));
+      const tol  = lastChoch * 0.0015;
+      zones.push(this.createBaseZone({ type: "breaker", side, priceLevel: lastChoch, priceHigh: lastChoch + tol, priceLow: lastChoch - tol, startTime: Date.now(), reasons: ["Breaker Block — CHOCH Level"], strength: 68 }));
     }
-    return zones;
+
+    // Sweep-and-flip breakers
+    for (const sl of structure.swingLows.slice(-5)) {
+      const c     = candles[sl.index]!;
+      const swept = candles.slice(sl.index + 1, sl.index + 10).some(nc => nc.close < c.low);
+      if (swept && structure.structure === "bearish") {
+        const hi = Math.max(c.open, c.close);
+        const lo = Math.min(c.open, c.close);
+        zones.push(this.createBaseZone({ type: "breaker", side: "bearish", priceLevel: sl.price, priceHigh: hi, priceLow: lo, startTime: c.timestamp, reasons: ["Bearish Breaker — Swept Demand"], strength: 65 }));
+      }
+    }
+
+    for (const sh of structure.swingHighs.slice(-5)) {
+      const c     = candles[sh.index]!;
+      const swept = candles.slice(sh.index + 1, sh.index + 10).some(nc => nc.close > c.high);
+      if (swept && structure.structure === "bullish") {
+        const hi = Math.max(c.open, c.close);
+        const lo = Math.min(c.open, c.close);
+        zones.push(this.createBaseZone({ type: "breaker", side: "bullish", priceLevel: sh.price, priceHigh: hi, priceLow: lo, startTime: c.timestamp, reasons: ["Bullish Breaker — Swept Supply"], strength: 65 }));
+      }
+    }
+
+    return zones.slice(0, 5);
   }
 
   // ─────────────────────────────────────────
@@ -251,58 +335,233 @@ export class ZoneEngine {
   // ─────────────────────────────────────────
 
   private static detectLiquidityZones(candles: Candle[]): Zone[] {
-    const recent  = candles.slice(-50);
-    const highest = Math.max(...recent.map(c => c.high));
-    const lowest  = Math.min(...recent.map(c => c.low));
-    const tol     = (highest - lowest) * 0.001;
+    const zones: Zone[]   = [];
+    const recent          = candles.slice(-60);
+    const priceRange      = Math.max(...recent.map(c => c.high)) - Math.min(...recent.map(c => c.low));
+    const tol             = priceRange * 0.002;
 
-    return [
-      this.createBaseZone("liquidity", "bearish", highest, Date.now() - 86_400_000,
-        ["Equal Highs Liquidity"], highest + tol, highest - tol),
-      this.createBaseZone("liquidity", "bullish",  lowest,  Date.now() - 86_400_000,
-        ["Equal Lows Liquidity"],  lowest  + tol, lowest  - tol),
-    ];
+    // Группировка по уровням
+    const highGroups: { price: number; count: number }[] = [];
+    const lowGroups:  { price: number; count: number }[] = [];
+
+    for (const c of recent) {
+      const hg = highGroups.find(g => Math.abs(g.price - c.high) <= tol);
+      if (hg) hg.count++; else highGroups.push({ price: c.high, count: 1 });
+
+      const lg = lowGroups.find(g => Math.abs(g.price - c.low) <= tol);
+      if (lg) lg.count++; else lowGroups.push({ price: c.low, count: 1 });
+    }
+
+    for (const g of highGroups.filter(g => g.count >= 2).sort((a, b) => b.count - a.count).slice(0, 3)) {
+      zones.push(this.createBaseZone({ type: "liquidity", side: "bearish", priceLevel: g.price, priceHigh: g.price + tol, priceLow: g.price - tol, startTime: recent[0]!.timestamp, reasons: [`Equal Highs — ${g.count} touches`], strength: Math.min(85, 45 + g.count * 10) }));
+    }
+
+    for (const g of lowGroups.filter(g => g.count >= 2).sort((a, b) => b.count - a.count).slice(0, 3)) {
+      zones.push(this.createBaseZone({ type: "liquidity", side: "bullish", priceLevel: g.price, priceHigh: g.price + tol, priceLow: g.price - tol, startTime: recent[0]!.timestamp, reasons: [`Equal Lows — ${g.count} touches`], strength: Math.min(85, 45 + g.count * 10) }));
+    }
+
+    return zones;
   }
 
   // ─────────────────────────────────────────
-  // VOLUME PROFILE
+  // VOLUME PROFILE — настоящий гистограмм (50 бакетов)
   // ─────────────────────────────────────────
 
   static calculateVolumeProfile(candles: Candle[]): VolumeProfile {
-    const prices = candles.flatMap(c => [c.high, c.low, (c.high + c.low) / 2]);
-    const sorted = [...prices].sort((a, b) => a - b);
-    const poc    = sorted[Math.floor(sorted.length * 0.5)]!;
+    const lo      = Math.min(...candles.map(c => c.low));
+    const hi      = Math.max(...candles.map(c => c.high));
+    const range   = hi - lo;
+    const BINS    = 50;
+    const binSz   = range / BINS;
+    const vol     = new Float64Array(BINS);
+
+    for (const c of candles) {
+      const v   = c.volume ?? Math.abs(c.close - c.open) * 1000;
+      const mid = (c.high + c.low) / 2;
+      const idx = Math.min(BINS - 1, Math.floor((mid - lo) / binSz));
+      vol[idx] += v;
+    }
+
+    const maxVol = Math.max(...vol);
+    const pocIdx = Array.from(vol).indexOf(maxVol);
+    const poc    = lo + (pocIdx + 0.5) * binSz;
+
+    // VAH / VAL — 70% объёма от POC
+    const totalVol = Array.from(vol).reduce((s, v) => s + v, 0);
+    const target   = totalVol * 0.70;
+    let acc = 0, upper = pocIdx, lower = pocIdx;
+
+    while (acc < target && (upper < BINS - 1 || lower > 0)) {
+      const upV   = upper < BINS - 1 ? vol[upper + 1]! : 0;
+      const downV = lower > 0        ? vol[lower - 1]! : 0;
+      if (upper >= BINS - 1 || (lower > 0 && downV > upV)) { lower--; acc += downV; }
+      else { upper++; acc += upV; }
+    }
+
+    const vah = lo + (upper + 1) * binSz;
+    const val = lo + lower * binSz;
+
+    const hvnThreshold = maxVol * 0.65;
+    const highVolumeNodes = Array.from(vol)
+      .map((v, i) => ({ v, price: lo + (i + 0.5) * binSz }))
+      .filter(b => b.v >= hvnThreshold && Math.abs(b.price - poc) > binSz * 2)
+      .map(b => b.price)
+      .slice(0, 4);
+
+    return { poc, vah, val, highVolumeNodes };
+  }
+
+  // ─────────────────────────────────────────
+  // PREMIUM / DISCOUNT / EQUILIBRIUM
+  // ─────────────────────────────────────────
+
+  static analyzeRange(candles: Candle[], lookback = 100): RangeAnalysis {
+    const recent = candles.slice(-lookback);
+    const rangeHigh = Math.max(...recent.map(c => c.high));
+    const rangeLow  = Math.min(...recent.map(c => c.low));
+    const span      = rangeHigh - rangeLow;
+    const eq        = rangeLow + span * 0.5;
+
+    const lastClose = recent[recent.length - 1]!.close;
+    const relPos    = (lastClose - rangeLow) / span;
+
+    let currentBias: RangeAnalysis["currentBias"];
+    if (relPos > 0.618)      currentBias = "premium";
+    else if (relPos < 0.382) currentBias = "discount";
+    else                     currentBias = "equilibrium";
 
     return {
-      poc,
-      vah: poc * 1.012,
-      val: poc * 0.988,
-      highVolumeNodes: [poc],
+      rangeHigh,
+      rangeLow,
+      equilibrium:     eq,
+      premiumTop:      rangeHigh,
+      premiumBottom:   eq,
+      discountTop:     eq,
+      discountBottom:  rangeLow,
+      currentBias,
     };
   }
 
   // ─────────────────────────────────────────
-  // ОБОГАЩЕНИЕ + MITIGATION CHECK
+  // DISPLACEMENT
+  // ─────────────────────────────────────────
+
+  static detectDisplacement(candles: Candle[], multiplier = 3): Displacement[] {
+    const recent   = candles.slice(-80);
+    const avgBody  = recent.reduce((s, c) => s + Math.abs(c.close - c.open), 0) / recent.length;
+    const threshold = avgBody * multiplier;
+    const result: Displacement[] = [];
+
+    for (let i = 0; i < recent.length; i++) {
+      const c    = recent[i]!;
+      const body = Math.abs(c.close - c.open);
+      if (body > threshold) {
+        result.push({
+          direction: c.close > c.open ? "bullish" : "bearish",
+          magnitude: body / avgBody,
+          candleIndex: i,
+          timestamp: c.timestamp,
+        });
+      }
+    }
+
+    return result.slice(-5);
+  }
+
+  // ─────────────────────────────────────────
+  // BACKTESTING
+  // ─────────────────────────────────────────
+
+  static backtestZones(
+    zones:    Zone[],
+    candles:  Candle[],
+    targetRR = 2.0,
+    slPct    = 0.002
+  ): BacktestResult[] {
+    const results: BacktestResult[] = [];
+
+    for (const zone of zones) {
+      const entry = zone.priceLevel;
+      const sl    = zone.side === "bullish"
+        ? entry * (1 - slPct)
+        : entry * (1 + slPct);
+      const risk  = Math.abs(entry - sl);
+      const tp    = zone.side === "bullish"
+        ? entry + risk * targetRR
+        : entry - risk * targetRR;
+
+      // Свечи ПОСЛЕ формирования зоны
+      const afterIdx = candles.findIndex(c => c.timestamp > zone.startTime);
+      if (afterIdx === -1) {
+        results.push({ zoneId: zone.id, zoneType: zone.type, side: zone.side, triggered: false });
+        continue;
+      }
+
+      const future = candles.slice(afterIdx);
+      let triggered = false, triggerTime: number | undefined, triggerPrice: number | undefined;
+      let outcome: BacktestResult["outcome"] = "open";
+      let pipsGained = 0;
+
+      for (const c of future) {
+        // Вход в зону
+        if (!triggered) {
+          const touched = zone.side === "bullish"
+            ? c.low <= entry && c.high >= entry
+            : c.high >= entry && c.low <= entry;
+          if (touched) {
+            triggered    = true;
+            triggerTime  = c.timestamp;
+            triggerPrice = entry;
+          }
+          continue;
+        }
+
+        // Проверка SL / TP после входа
+        if (zone.side === "bullish") {
+          if (c.low <= sl)  { outcome = "loss"; pipsGained = Math.round((sl - entry) / entry * 10000); break; }
+          if (c.high >= tp) { outcome = "win";  pipsGained = Math.round((tp - entry) / entry * 10000); break; }
+        } else {
+          if (c.high >= sl) { outcome = "loss"; pipsGained = Math.round((entry - sl) / entry * 10000); break; }
+          if (c.low <= tp)  { outcome = "win";  pipsGained = Math.round((entry - tp) / entry * 10000); break; }
+        }
+      }
+
+      results.push({
+        zoneId:      zone.id,
+        zoneType:    zone.type,
+        side:        zone.side,
+        triggered,
+        triggerTime,
+        triggerPrice,
+        outcome:     triggered ? outcome : undefined,
+        rMultiple:   triggered && outcome === "win" ? targetRR : triggered && outcome === "loss" ? -1 : undefined,
+        pipsGained:  triggered ? pipsGained : undefined,
+      });
+    }
+
+    return results;
+  }
+
+  // ─────────────────────────────────────────
+  // ENRICH + GLOBAL MITIGATION CHECK
   // ─────────────────────────────────────────
 
   private static enrichZoneAndCheckMitigation(
-    zone: Zone,
-    candles: Candle[],
+    zone:      Zone,
+    candles:   Candle[],
     structure: MarketStructureResult,
-    vp: VolumeProfile,
-    session: SessionInfo,
+    vp:        VolumeProfile,
+    session:   SessionInfo,
     killZones: string[]
   ): Zone {
     let confluence = 0;
     const reasons  = [...zone.reasons];
 
-    // Kill Zones
     if (killZones.length > 0) {
       confluence += 25;
       reasons.push(`Kill Zone: ${killZones.join(", ")}`);
     }
 
-    // Структура рынка
     if (
       (structure.structure === "bullish" && zone.side === "bullish") ||
       (structure.structure === "bearish" && zone.side === "bearish")
@@ -311,32 +570,54 @@ export class ZoneEngine {
       reasons.push("HTF Structure Alignment");
     }
 
-    // Volume Profile
     if (Math.abs(zone.priceLevel - vp.poc) / vp.poc < 0.01) {
-      confluence += 18;
-      reasons.push("Near POC");
+      confluence += 18; reasons.push("Near POC");
+    } else if (Math.abs(zone.priceLevel - vp.vah) / vp.vah < 0.005) {
+      confluence += 10; reasons.push("Near VAH");
+    } else if (Math.abs(zone.priceLevel - vp.val) / vp.val < 0.005) {
+      confluence += 10; reasons.push("Near VAL");
+    }
+    for (const hvn of vp.highVolumeNodes) {
+      if (Math.abs(zone.priceLevel - hvn) / zone.priceLevel < 0.002) {
+        confluence += 7; reasons.push("HVN Confluence"); break;
+      }
     }
 
-    // BOS / CHOCH близость
-    const nearChoch = structure.chochLevels.some(c => Math.abs(zone.priceLevel - c) / zone.priceLevel < 0.003);
-    const nearBos   = structure.bosLevels.some(b => Math.abs(zone.priceLevel - b) / zone.priceLevel < 0.003);
-    if (nearChoch) { confluence += 20; reasons.push("CHOCH Confluence"); }
-    else if (nearBos) { confluence += 12; reasons.push("BOS Confluence"); }
+    if (structure.chochLevels.some(c => Math.abs(zone.priceLevel - c) / zone.priceLevel < 0.003)) {
+      confluence += 20; reasons.push("CHOCH Confluence");
+    } else if (structure.bosLevels.some(b => Math.abs(zone.priceLevel - b) / zone.priceLevel < 0.003)) {
+      confluence += 12; reasons.push("BOS Confluence");
+    }
 
-    // Сессия
-    if (session.isActive) { confluence += 5; reasons.push(`${session.name} Session Active`); }
+    // Psychological level (round number)
+    const rounded = Math.round(zone.priceLevel / 0.01) * 0.01;
+    if (Math.abs(zone.priceLevel - rounded) / zone.priceLevel < 0.0005) {
+      confluence += 8; reasons.push("Psychological Level");
+    }
 
-    // Mitigation Check — последние 40 свечей
-    const recentCandles = candles.slice(-40);
-    const isMitigated   = zone.side === "bullish"
-      ? recentCandles.some(c => c.low  <= zone.priceLevel)
-      : recentCandles.some(c => c.high >= zone.priceLevel);
+    if (session.isActive) { confluence += 5; reasons.push(`${session.name} Session`); }
 
+    // ─── Глобальный mitigation check (все свечи после формирования зоны) ───
+    const afterIdx = candles.findIndex(c => c.timestamp > zone.startTime);
+    const checkCandles = afterIdx >= 0 ? candles.slice(afterIdx) : candles.slice(-40);
+
+    let mitigated        = false;
     let mitigationTime: number | undefined;
-    if (isMitigated) {
-      mitigationTime = recentCandles[recentCandles.length - 1]!.timestamp;
-      reasons.push("Zone Mitigated");
+    let mitigationPrice: number | undefined;
+
+    for (const c of checkCandles) {
+      const touched = zone.side === "bullish"
+        ? c.low  <= zone.priceLevel
+        : c.high >= zone.priceLevel;
+      if (touched) {
+        mitigated       = true;
+        mitigationTime  = c.timestamp;
+        mitigationPrice = zone.side === "bullish" ? c.low : c.high;
+        break;
+      }
     }
+
+    if (mitigated) reasons.push("Zone Mitigated");
 
     return {
       ...zone,
@@ -344,14 +625,15 @@ export class ZoneEngine {
       probability:     Math.min(95, Math.round(zone.probability + confluence * 0.65)),
       strength:        Math.min(95, Math.round(zone.strength    + confluence * 0.45)),
       reasons,
-      session: session.name,
-      mitigated: isMitigated,
-      ...(mitigationTime !== undefined ? { mitigationTime } : {}),
+      session:         session.name,
+      mitigated,
+      ...(mitigationTime  !== undefined ? { mitigationTime  } : {}),
+      ...(mitigationPrice !== undefined ? { mitigationPrice } : {}),
     };
   }
 
   // ─────────────────────────────────────────
-  // ФИЛЬТРАЦИЯ
+  // FILTER
   // ─────────────────────────────────────────
 
   private static filterSignificantZones(zones: Zone[]): Zone[] {
@@ -362,66 +644,77 @@ export class ZoneEngine {
   }
 
   // ─────────────────────────────────────────
-  // УТИЛИТЫ
+  // CREATE BASE ZONE — один чистый объект-параметр
   // ─────────────────────────────────────────
 
-  private static createBaseZone(
-    type: Zone["type"],
-    side: Zone["side"],
-    price: number,
-    time: number,
-    reasons: string[],
-    priceHigh?: number,
-    priceLow?: number,
-    strength = 65
-  ): Zone {
+  private static createBaseZone(opts: {
+    type:       Zone["type"];
+    side:       Zone["side"];
+    priceLevel: number;
+    priceHigh?: number;
+    priceLow?:  number;
+    startTime:  number;
+    reasons:    string[];
+    strength?:  number;
+  }): Zone {
+    const { type, side, priceLevel, priceHigh, priceLow, startTime, reasons, strength = 65 } = opts;
     return {
-      id: `${type}-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
-      type,
-      side,
-      priceLevel: price,
-      priceHigh,
-      priceLow,
-      strength,
-      probability: 52,
-      startTime: time,
-      mitigated: false,
+      id:             `${type}-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
+      type, side, priceLevel, priceHigh, priceLow, strength,
+      probability:    52,
+      startTime,
+      mitigated:      false,
       confluenceScore: 0,
       reasons,
     };
   }
 
+  private static deduplicateByPrice(zones: Zone[], max: number): Zone[] {
+    const out: Zone[] = [];
+    const sorted = [...zones].sort((a, b) => b.strength - a.strength);
+    for (const z of sorted) {
+      const dup = out.some(f =>
+        f.side === z.side && f.type === z.type &&
+        Math.abs(f.priceLevel - z.priceLevel) / z.priceLevel < 0.002
+      );
+      if (!dup) { out.push(z); if (out.length >= max) break; }
+    }
+    return out;
+  }
+
+  // ─────────────────────────────────────────
+  // SESSION / KILL ZONE HELPERS
+  // ─────────────────────────────────────────
+
   static getCurrentSession(): SessionInfo {
-    const hour = new Date().getUTCHours();
-    if (hour >= 7  && hour < 10) return { name: "London Open",  isActive: true };
-    if (hour >= 10 && hour < 12) return { name: "London",       isActive: true };
-    if (hour >= 12 && hour < 17) return { name: "New York",     isActive: true };
-    if (hour >= 0  && hour < 2)  return { name: "Asian Open",   isActive: true };
-    if (hour >= 2  && hour < 7)  return { name: "Asian",        isActive: true };
+    const h = new Date().getUTCHours();
+    if (h >= 7  && h < 10) return { name: "London Open",  isActive: true };
+    if (h >= 10 && h < 12) return { name: "London",       isActive: true };
+    if (h >= 12 && h < 17) return { name: "New York",     isActive: true };
+    if (h >= 0  && h < 2)  return { name: "Asian Open",   isActive: true };
+    if (h >= 2  && h < 7)  return { name: "Asian",        isActive: true };
     return { name: "Off Hours", isActive: false };
   }
 
   static getActiveKillZones(): string[] {
-    const hour = new Date().getUTCHours();
-    return this.KILL_ZONES
-      .filter(kz => hour >= kz.start && hour <= kz.end)
-      .map(kz => kz.name);
+    const h = new Date().getUTCHours();
+    return this.KILL_ZONES.filter(kz => h >= kz.start && h <= kz.end).map(kz => kz.name);
   }
 
   static getKillZones(): KillZoneInfo[] {
-    const hour = new Date().getUTCHours();
+    const h = new Date().getUTCHours();
     return this.KILL_ZONES.map(kz => ({
       name: kz.name,
-      active: hour >= kz.start && hour <= kz.end,
+      active: h >= kz.start && h <= kz.end,
       utcRange: kz.utcRange,
     }));
   }
 
   // ─────────────────────────────────────────
-  // ГЕНЕРАТОР ДЕМО-СВЕЧЕЙ
+  // DEMO CANDLE GENERATOR
   // ─────────────────────────────────────────
 
-  private static readonly SYMBOL_BASE_PRICES: Record<string, number> = {
+  private static readonly BASE_PRICES: Record<string, number> = {
     EURUSD: 1.0867, GBPUSD: 1.2733, USDJPY: 149.267,
     USDCAD: 1.3627, USDCHF: 0.8987, AUDUSD: 0.6455,
     NZDUSD: 0.6045, EURGBP: 0.8535, AUDJPY: 96.35,
@@ -429,36 +722,36 @@ export class ZoneEngine {
     XAUUSD: 2348.0, XAGUSD: 27.45,  BTCUSD: 67200.0, ETHUSD: 3520.0,
   };
 
-  private static readonly TIMEFRAME_INTERVAL_MS: Record<string, number> = {
+  private static readonly TF_INTERVAL_MS: Record<string, number> = {
     M1: 60_000, M5: 300_000, M15: 900_000,
     H1: 3_600_000, H4: 14_400_000, D1: 86_400_000,
   };
 
   static generateDemoCandles(
-    symbol    = "EURUSD",
-    count     = 150,
+    symbol   = "EURUSD",
+    count    = 150,
     overrideBasePrice?: number,
     timeframe: Timeframe = "H4"
   ): Candle[] {
-    const basePrice =
+    const sym = symbol.toUpperCase();
+    const base =
       overrideBasePrice ??
-      this.SYMBOL_BASE_PRICES[symbol.toUpperCase()] ??
-      (symbol.includes("JPY") ? 140 : symbol.includes("BTC") ? 67000 : symbol.includes("XAU") ? 2348 : 1.085);
+      this.BASE_PRICES[sym] ??
+      (sym.includes("JPY") ? 140 : sym.includes("BTC") ? 67000 : sym.includes("XAU") ? 2348 : 1.085);
 
-    const intervalMs    = this.TIMEFRAME_INTERVAL_MS[timeframe] ?? 14_400_000;
-    const tfScale       = Math.sqrt(intervalMs / 14_400_000);
-    const volatility    = basePrice * 0.002 * tfScale;
+    const intervalMs = this.TF_INTERVAL_MS[timeframe] ?? 14_400_000;
+    const tfScale    = Math.sqrt(intervalMs / 14_400_000);
+    const volatility = base * 0.002 * tfScale;
 
     const candles: Candle[] = [];
-    let price     = basePrice;
+    let price     = base;
     let timestamp = Date.now() - count * intervalMs;
     let trend     = 0;
 
     for (let i = 0; i < count; i++) {
       if (i % 20 === 0) trend = (Math.random() - 0.5) * 0.4;
-      const drift = trend * volatility;
       const open  = price;
-      const chg   = (Math.random() - 0.5) * volatility * 2 + drift;
+      const chg   = (Math.random() - 0.5) * volatility * 2 + trend * volatility;
       const close = open + chg;
       const high  = Math.max(open, close) + Math.random() * volatility * 0.5;
       const low   = Math.min(open, close) - Math.random() * volatility * 0.5;
