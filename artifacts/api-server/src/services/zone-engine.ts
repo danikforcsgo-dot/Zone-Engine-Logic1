@@ -77,11 +77,11 @@ const SESSION_DEFINITIONS: Array<Omit<SessionInfo, "isActive">> = [
 ];
 
 const KILL_ZONE_DEFINITIONS = [
-  { name: "London Open",         start: 7,  end: 10, utcRange: "07:00–10:00 UTC" },
-  { name: "NY Open",             start: 12, end: 15, utcRange: "12:00–15:00 UTC" },
-  { name: "London Close",        start: 14, end: 16, utcRange: "14:00–16:00 UTC" },
-  { name: "Asian KZ / NY Close", start: 21, end: 24, utcRange: "21:00–00:00 UTC" },
-  { name: "Asian Session Open",  start: 0,  end: 2,  utcRange: "00:00–02:00 UTC" },
+  { name: "London Open",        start: 7,  end: 10, utcRange: "07:00–10:00 UTC" },
+  { name: "NY Open",            start: 12, end: 15, utcRange: "12:00–15:00 UTC" },
+  { name: "London Close",       start: 15, end: 17, utcRange: "15:00–17:00 UTC" },
+  { name: "NY Close",           start: 20, end: 23, utcRange: "20:00–23:00 UTC" },
+  { name: "Asian Session Open", start: 0,  end: 2,  utcRange: "00:00–02:00 UTC" },
 ];
 
 export class ZoneEngine {
@@ -130,7 +130,7 @@ export class ZoneEngine {
 
     // 5. Enrich + mitigation check
     zones = zones.map(zone =>
-      this.enrichAndCheckMitigation(zone, sorted, marketStructure, volumeProfile, currentSession, activeKZNames)
+      this.enrichZoneAndCheckMitigation(zone, sorted, marketStructure, volumeProfile, currentSession, activeKZNames)
     );
 
     // 6. Filter (confluenceScore ≥ 35, non-mitigated), sort by confluenceScore
@@ -475,7 +475,7 @@ export class ZoneEngine {
   // ENRICH + MITIGATION CHECK  ← key improvement
   // ─────────────────────────────────────────
 
-  private static enrichAndCheckMitigation(
+  private static enrichZoneAndCheckMitigation(
     zone: Zone,
     candles: Candle[],
     structure: MarketStructureResult,

@@ -1,0 +1,131 @@
+// artifacts/api-server/src/services/zone-engine.ts
+export type Timeframe = "M1" | "M5" | "M15" | "H1" | "H4" | "D1";
+
+export type MarketStructure = "bullish" | "bearish" | "ranging";
+
+export interface Candle {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+}
+
+export interface Zone {
+  id: string;
+  type: "supply" | "demand" | "orderblock" | "fvg" | "breaker" | "liquidity" | "bos" | "choch";
+  side: "bullish" | "bearish";
+  priceLevel: number;
+  priceHigh?: number;
+  priceLow?: number;
+  strength: number;        // 0-100
+  probability: number;     // 0-100
+  startTime: number;
+  endTime?: number;
+  mitigated: boolean;
+  mitigationPrice?: number;
+  mitigationTime?: number;
+  confluenceScore: number;
+  reasons: string[];
+  session?: string;
+}
+
+export interface MarketStructureResult {
+  structure: MarketStructure;
+  bosLevels: number[];
+  chochLevels: number[];
+  swingHighs: { price: number; index: number }[];
+  swingLows: { price: number; index: number }[];
+}
+
+export interface VolumeProfile {
+  poc: number;
+  vah: number;
+  val: number;
+  highVolumeNodes: number[];
+}
+
+export class ZoneEngine {
+  private static readonly KILL_ZONES = [
+    { name: "London Open", start: 7, end: 10 },
+    { name: "NY Open", start: 12, end: 15 },
+    { name: "London Close", start: 15, end: 17 },
+    { name: "NY Close", start: 20, end: 23 },
+  ];
+
+  /**
+   * Главная функция расчёта зон
+   */
+  static calculateZones(
+    symbol: string,
+    candles: Candle[],
+    timeframe: Timeframe = "H4"
+  ): Zone[] {
+    if (candles.length < 80) {
+      throw new Error("Недостаточно данных для анализа (минимум 80 свечей)");
+    }
+
+    const currentSession = this.getCurrentSession();
+    const activeKillZones = this.getActiveKillZones();
+
+    // 1. Кэшируем swing points (самое важное для производительности)
+    const swings = this.findSwingPoints(candles);
+
+    // 2. Структура рынка + BOS/CHOCH
+    const structure = this.detectMarketStructureWithBOSCHOCH(candles, swings);
+
+    // 3. Генерация всех зон
+    let zones: Zone[] = [
+      ...this.detectFVGs(candles),
+      ...this.detectOrderBlocks(candles, structure),
+      ...this.detectBreakerBlocks(candles, structure),
+      ...this.detectLiquidityZones(candles),
+    ];
+
+    // 4. Volume Profile
+    const volumeProfile = this.calculateVolumeProfile(candles);
+
+    // 5. Обогащение + проверка mitigation
+    zones = zones.map(zone =>
+      this.enrichZoneAndCheckMitigation(zone, candles, structure, volumeProfile, currentSession, activeKillZones)
+    );
+
+    // 6. Финальная фильтрация и сортировка
+    return this.filterSignificantZones(zones);
+  }
+
+  private static findSwingPoints(candles: Candle[]) {
+    const left = 5, right = 5;
+    const swingHighs: { price: number; index: number }[] = [];
+    const swingLows: { price: number; index: number }[] = [];
+
+    for (let i = left; i < candles.length - right; i++) {
+      const window = candles.slice(i - left, i + right + 1);
+      const isHigh = candles[i].high === Math.max(...window.map(c => c.high));
+      const isLow = candles[i].low === Math.min(...window.map(c => c.low));
+
+      if (isHigh) swingHighs.push({ price: candles[i].high, index: i });
+      if (isLow) swingLows.push({ price: candles[i].low, index: i });
+    }
+
+    return { swingHighs, swingLows };
+  }
+
+  private static detectMarketStructureWithBOSCHOCH(
+    candles: Candle[],
+    swings: ReturnType<typeof this.findSwingPoints>
+  ): MarketStructureResult {
+    const { swingHighs, swingLows } = swings;
+    let structure: MarketStructure = "ranging";
+    const bosLevels: number[] = [];
+    const chochLevels: number[] = [];
+
+    let lastHigh = -Infinity;
+    let lastLow = Infinity;
+
+    // BOS / CHOCH по swing highs
+    for (const { price } of swingHighs) {
+      if (price > lastHigh) {
+        bosLevels.push(price);
+        if (structure
