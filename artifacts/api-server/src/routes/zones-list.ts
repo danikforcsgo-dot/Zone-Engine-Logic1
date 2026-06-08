@@ -4,7 +4,6 @@ import ZoneEngine, { type Timeframe } from "../services/zone-engine";
 const router = Router();
 
 const PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "USDCAD", "USDCHF", "AUDUSD", "NZDUSD"];
-
 const TIMEFRAMES: Timeframe[] = ["M15", "D1"];
 
 const TF_CANDLE_COUNT: Record<string, number> = {
@@ -36,28 +35,32 @@ let cachedZones: ComputedZone[] = [];
 let cacheComputedAt = 0;
 
 function analyzeOne(symbol: string, timeframe: Timeframe): ComputedZone[] {
-  const count = TF_CANDLE_COUNT[timeframe] ?? 150;
+  const count   = TF_CANDLE_COUNT[timeframe] ?? 150;
   const candles = ZoneEngine.generateDemoCandles(symbol, count, undefined, timeframe);
-  const { zones } = ZoneEngine.calculateZones(symbol, candles, timeframe);
+  const zones   = ZoneEngine.calculateZones(symbol, candles, timeframe);
 
   return zones
-    .filter((z) => !z.mitigated)
-    .map((z) => ({
-      id: `${symbol}-${timeframe}-${z.id}`,
-      symbol,
-      type: (z.side === "bullish" ? "Demand" : "Supply") as "Supply" | "Demand",
-      timeframe,
-      probability: z.probability,
-      priceHigh: z.priceHigh,
-      priceLow: z.priceLow,
-      strength: z.strength,
-      tests: 0,
-      ageDays: Math.round(((Date.now() - z.startTime) / (1000 * 60 * 60 * 24)) * 10) / 10,
-      poc: Math.round(((z.priceHigh + z.priceLow) / 2) * 100000) / 100000,
-      htfConfluence: Math.min(95, z.confluenceScore + 40),
-      reasons: z.reasons,
-      zoneType: z.type,
-    }));
+    .filter(z => !z.mitigated)
+    .map(z => {
+      const hi  = z.priceHigh ?? z.priceLevel * 1.001;
+      const lo  = z.priceLow  ?? z.priceLevel * 0.999;
+      return {
+        id:           `${symbol}-${timeframe}-${z.id}`,
+        symbol,
+        type:         (z.side === "bullish" ? "Demand" : "Supply") as "Supply" | "Demand",
+        timeframe,
+        probability:  z.probability,
+        priceHigh:    hi,
+        priceLow:     lo,
+        strength:     z.strength,
+        tests:        0,
+        ageDays:      Math.round(((Date.now() - z.startTime) / (1000 * 60 * 60 * 24)) * 10) / 10,
+        poc:          Math.round(((hi + lo) / 2) * 100000) / 100000,
+        htfConfluence: Math.min(95, z.confluenceScore + 40),
+        reasons:      z.reasons,
+        zoneType:     z.type,
+      };
+    });
 }
 
 function refreshCache(): void {
@@ -67,12 +70,12 @@ function refreshCache(): void {
       try {
         results.push(...analyzeOne(symbol, tf));
       } catch {
-        // skip on error
+        // пропускаем при ошибке
       }
     }
   }
-  cachedZones = results.sort((a, b) => b.probability - a.probability).slice(0, 40);
-  cacheComputedAt = Date.now();
+  cachedZones      = results.sort((a, b) => b.probability - a.probability).slice(0, 40);
+  cacheComputedAt  = Date.now();
 }
 
 setImmediate(() => {
