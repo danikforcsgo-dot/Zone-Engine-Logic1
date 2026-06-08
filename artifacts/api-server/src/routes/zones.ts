@@ -145,6 +145,53 @@ router.get("/zones/sessions", (_req, res) => {
   });
 });
 
+// ─── GET /zones/htf-bias ────────────────────────────────────────────────────
+
+router.get("/zones/htf-bias", (req, res) => {
+  const symbol = typeof req.query["symbol"] === "string"
+    ? req.query["symbol"].toUpperCase()
+    : "EURUSD";
+  const bias = ZoneEngine.getHTFBias(symbol);
+  res.json({ symbol, ...bias });
+});
+
+// ─── GET /zones/pine-script ─────────────────────────────────────────────────
+
+router.get("/zones/pine-script", (req, res) => {
+  try {
+    const symbol    = typeof req.query["symbol"]    === "string" ? req.query["symbol"].toUpperCase() : "EURUSD";
+    const timeframe = (typeof req.query["timeframe"] === "string" ? req.query["timeframe"] : "H4") as Timeframe;
+    const candles   = ZoneEngine.generateDemoCandles(symbol, 150, undefined, timeframe);
+    const zones     = ZoneEngine.calculateZones(symbol, candles, timeframe);
+    const script    = ZoneEngine.toPineScript(zones, symbol);
+
+    res.setHeader("Content-Type", "text/plain");
+    res.setHeader("Content-Disposition", `attachment; filename="zones_${symbol}_${timeframe}.pine"`);
+    res.send(script);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message ?? "Pine Script export failed" });
+  }
+});
+
+// ─── GET /zones/signals ─────────────────────────────────────────────────────
+
+router.get("/zones/signals-from-zones", (req, res) => {
+  try {
+    const symbol       = typeof req.query["symbol"]       === "string" ? req.query["symbol"].toUpperCase()  : "EURUSD";
+    const timeframe    = (typeof req.query["timeframe"]    === "string" ? req.query["timeframe"]  : "H4") as Timeframe;
+    const currentPrice = typeof req.query["price"]         === "string" ? parseFloat(req.query["price"]) : undefined;
+
+    const candles  = ZoneEngine.generateDemoCandles(symbol, 150, undefined, timeframe);
+    const zones    = ZoneEngine.calculateZones(symbol, candles, timeframe);
+    const lastClose = currentPrice ?? candles[candles.length - 1]!.close;
+    const signals  = ZoneEngine.generateTradingSignals(symbol, zones, lastClose);
+
+    res.json({ symbol, timeframe, currentPrice: lastClose, signals });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message ?? "Signal generation failed" });
+  }
+});
+
 // ─── GET /zones/demo ────────────────────────────────────────────────────────
 
 router.get("/zones/demo", (_req, res) => {
